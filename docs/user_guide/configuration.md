@@ -417,9 +417,10 @@ finds fewer, the rest repeat the last sampled token.
 ## Multithreaded weight loading
 
 The direct-to-device weight loader (`--load-format spyre`) is the default for the models
-it supports; `--load-format safetensors` goes back to vLLM's loader. It takes vLLM's two
-`--model-loader-extra-config` keys to read ahead on a thread pool. The pool is on by
-default; to go back to the serial loop:
+it supports; `--load-format safetensors` goes back to vLLM's loader. That includes `fp8`
+checkpoints and compressed-tensors FP8 ones quantized per channel; other quantized models
+use vLLM's loader. It takes vLLM's two `--model-loader-extra-config` keys to read ahead on
+a thread pool. The pool is on by default; to go back to the serial loop:
 
 ```bash
 vllm serve <model> --model-loader-extra-config '{"enable_multithread_load": false}'
