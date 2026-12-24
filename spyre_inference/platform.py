@@ -233,14 +233,15 @@ def _spyre_loader_supported(vllm_config) -> bool:
 
 
 def _fp8_streams_to_card(model_config) -> bool:
-    """vLLM requantizes per-tensor compressed-tensors weights on the host after loading."""
+    """Not with block scales, which no Spyre kernel runs, nor per-tensor compressed-tensors
+    weights, which vLLM requantizes on the host after loading."""
     quant_cfg = getattr(model_config.hf_config, "quantization_config", None) or getattr(
         model_config.hf_text_config, "quantization_config", None
     )
     if not isinstance(quant_cfg, dict):
         return False
     if model_config.quantization == "fp8":
-        return True
+        return not quant_cfg.get("weight_block_size")
     if model_config.quantization != "compressed-tensors":
         return False
     weights = [g.get("weights") or {} for g in (quant_cfg.get("config_groups") or {}).values()]
@@ -1085,7 +1086,8 @@ class TorchSpyrePlatform(CpuPlatform):
         ):
             raise ValueError(
                 "--load-format spyre is not supported for this configuration. "
-                "Supported: unquantized, fp8 or per-channel FP8 compressed-tensors, "
+                "Supported: unquantized, fp8 without block scales, or per-channel FP8 "
+                "compressed-tensors; "
                 "dense, non-MoE, generate-only, "
                 "non-transformers-backend models without head_dim / "
                 "intermediate_size padding or speculative decoding. "

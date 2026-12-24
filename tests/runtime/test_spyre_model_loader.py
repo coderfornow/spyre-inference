@@ -199,13 +199,14 @@ def _ct_groups(*strategies, num_bits=8):
     ("quantization", "quant_cfg", "supported"),
     [
         ("fp8", {"quant_method": "fp8"}, True),
+        ("fp8", {"quant_method": "fp8", "weight_block_size": [128, 128]}, False),
         ("compressed-tensors", {"config_groups": _ct_groups("channel", "channel")}, True),
         ("compressed-tensors", {"config_groups": _ct_groups("tensor")}, False),
         ("compressed-tensors", {"config_groups": _ct_groups("channel", "tensor")}, False),
         ("compressed-tensors", {"config_groups": _ct_groups("channel", num_bits=4)}, False),
         ("compressed-tensors", {"config_groups": {}}, False),
     ],
-    ids=["fp8", "ct-channel", "ct-tensor", "ct-mixed", "ct-4bit", "ct-no-groups"],
+    ids=["fp8", "fp8-block", "ct-channel", "ct-tensor", "ct-mixed", "ct-4bit", "ct-no-groups"],
 )
 def test_spyre_loader_supported_fp8(quantization, quant_cfg, supported):
     ns = _make_ns(quantization=quantization, quant_cfg=quant_cfg)
@@ -865,6 +866,23 @@ def test_pool_is_capped_at_the_device_stream_count(tmp_path, monkeypatch, tp_gro
     assert widths == [32]
 
 
+def test_quantized_keys_without_a_parameter_are_read_on_the_host(
+    tmp_path, monkeypatch, tp_group, host_only
+):
+    weights = {"weight": torch.zeros(1, 4), "k_proj.output_scale": torch.ones(1)}
+    _recorded_checkpoint(tmp_path, monkeypatch, weights)
+    reads = {}
+    monkeypatch.setattr(loader_mod, "_read_ahead", lambda r, *_: iter(reads.update(r) or ()))
+
+    model_config = SimpleNamespace(dtype=torch.float16, quantization="fp8")
+    model = nn.Linear(4, 1, bias=False)
+    list(_extra_config_loader({}).get_all_weights(model_config, model))
+
+    assert {name for name, read in reads.items() if isinstance(read, loader_mod._CardRead)} == {
+        "weight"
+    }
+
+
 def test_closing_get_all_weights_early_stops_the_pool(tmp_path, monkeypatch, tp_group, host_only):
     _recorded_checkpoint(tmp_path, monkeypatch, {f"w{i}": torch.zeros(4) for i in range(8)})
     loaded = _extra_config_loader({}).get_all_weights(
@@ -1171,11 +1189,36 @@ def test_fp8_card_writes_finish_before_the_checkpoint_closes(monkeypatch):
     model = nn.Module()
     model.weight = _host_card_weight(64, 64)
     with _pool() as pool:
-        with _fp8_card_writes(model, pool):
+        with _fp8_card_writes(model, pool, 2):
             model.weight.load_column_parallel_weight(_fp8_weight(64, 64))
             threading.Timer(0.2, leaving.set).start()
         events.append("closed")
     assert events == ["written", "closed"]
+
+
+def test_fp8_card_writes_are_capped(monkeypatch):
+    release, capped = threading.Event(), threading.Event()
+    monkeypatch.setattr(
+        "torch_spyre._C.copy_tensor", lambda src, dst, non_blocking: release.wait(30)
+    )
+    model = nn.Module()
+    model.weight = _host_card_weight(64, 64)
+    submitted = []
+
+    def load():
+        for i in range(3):
+            model.weight.load_column_parallel_weight(_fp8_weight(64, 64))
+            submitted.append(i)
+        capped.set()
+
+    with _pool() as pool, _fp8_card_writes(model, pool, 2):
+        loading = threading.Thread(target=load)
+        loading.start()
+        assert not capped.wait(0.5)
+        assert submitted == [0, 1]
+        release.set()
+        loading.join(30)
+    assert submitted == [0, 1, 2]
 
 
 def test_fp8_card_writes_raise_a_failed_write(monkeypatch):
@@ -1188,7 +1231,7 @@ def test_fp8_card_writes_raise_a_failed_write(monkeypatch):
     with (
         _pool() as pool,
         pytest.raises(RuntimeError, match="bad write"),
-        _fp8_card_writes(model, pool),
+        _fp8_card_writes(model, pool, 2),
     ):
         model.weight.load_column_parallel_weight(_fp8_weight(64, 64))
 
@@ -1213,7 +1256,7 @@ def test_fp8_shards_on_card_match_the_whole_weight_dma(tp_group, pooled):
     pool = ThreadPoolExecutor(
         2, initializer=_start_upload_thread, initargs=(torch.spyre.current_device(),)
     )
-    with pool, _fp8_card_writes(model, pool if pooled else None):
+    with pool, _fp8_card_writes(model, pool if pooled else None, 2):
         _load_qkv(param, q, k, v, 256, 128)
 
     whole = _dma_checkpoint_qfp8wt(torch.cat([q, k, v]).t().contiguous())

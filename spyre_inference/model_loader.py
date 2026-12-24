@@ -148,14 +148,15 @@ class SpyreModelLoader(BaseModelLoader):
                         target_dtype=target_dtype,  # ty: ignore[unknown-argument]
                     ) as f_spyre,
                     safe_open(shard_path, framework="pt", device="cpu") as f_cpu,
-                    _fp8_card_writes(model, pool),
+                    _fp8_card_writes(model, pool, num_threads),
                 ):
                     ordered_keys = f_spyre.offset_keys()
                     cpu_keys = {
                         k for k in ordered_keys if _param_name_for(model, k) in cpu_fallback_names
                     }
                     if quantized:
-                        # KV scales get their parameter name inside load_weights.
+                        # load_weights renames these itself (KV scales) or drops them (the
+                        # weights of a disabled vision tower).
                         cpu_keys |= {
                             k for k in ordered_keys if _param_name_for(model, k) not in param_names
                         }
@@ -386,9 +387,12 @@ class SpyreFp8CardWeight(ModelWeightParameter):
 
 
 @contextmanager
-def _fp8_card_writes(model: nn.Module, pool: ThreadPoolExecutor | None) -> Iterator[None]:
-    """Write FP8 card weights on ``pool``; the writes read the mapped file, so wait for them."""
-    pending: list[Future] = []
+def _fp8_card_writes(
+    model: nn.Module, pool: ThreadPoolExecutor | None, num_threads: int
+) -> Iterator[None]:
+    """Write FP8 card weights on ``pool``, up to ``num_threads`` at a time; the writes read the
+    mapped file, so wait for them."""
+    pending: deque[Future] = deque()
 
     def write(src: torch.Tensor, dst: torch.Tensor) -> None:
         from torch_spyre._C import copy_tensor
@@ -396,6 +400,8 @@ def _fp8_card_writes(model: nn.Module, pool: ThreadPoolExecutor | None) -> Itera
         if pool is None:
             copy_tensor(src, dst, non_blocking=False)
         else:
+            if len(pending) >= num_threads:
+                pending.popleft().result()
             pending.append(pool.submit(copy_tensor, src, dst, non_blocking=False))
 
     for param in model.parameters():
